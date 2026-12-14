@@ -1104,7 +1104,7 @@ namespace ReClowns
         public void BuildBackground(Bitmap backdrop, Color tint, int opacityPct, int dimPct)
         {
             if (Width <= 0 || Height <= 0) return;
-            Bitmap bmp = new Bitmap(Width, Height);
+            Bitmap bmp = new Bitmap(Width, Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
             using (Graphics g = Graphics.FromImage(bmp))
             {
                 if (backdrop != null) g.DrawImage(backdrop, new Rectangle(0, 0, Width, Height), Bounds, GraphicsUnit.Pixel);
@@ -1125,6 +1125,12 @@ namespace ReClowns
         {
             if (_bg != null) g.DrawImage(_bg, new Rectangle(0, 0, rect.Width, rect.Height), rect, GraphicsUnit.Pixel);
             else g.Clear(Theme.Panel);
+        }
+
+        /// Звільнити фон (поки оверлей схований).
+        public void ClearBackground()
+        {
+            if (_bg != null) { _bg.Dispose(); _bg = null; }
         }
 
         private int Pad { get { return Theme.S(18); } }

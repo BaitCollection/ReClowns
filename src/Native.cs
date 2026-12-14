@@ -56,6 +56,40 @@ namespace ReClowns
             try { SetWindowDisplayAffinity(hwnd, 0x11 /*WDA_EXCLUDEFROMCAPTURE*/); } catch { }
         }
 
+        [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
+        [DllImport("gdi32.dll")] private static extern bool StretchBlt(IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, int sw, int sh, uint rop);
+        [DllImport("gdi32.dll")] private static extern int SetStretchBltMode(IntPtr hdc, int mode);
+        [DllImport("gdi32.dll")] private static extern bool SetBrushOrgEx(IntPtr hdc, int x, int y, IntPtr old);
+
+        /// Знімок частини екрана одразу зменшеним (Windows зменшує сама — швидше, ніж знімати повний і зменшувати потім).
+        public static bool CaptureScreenScaled(System.Drawing.Bitmap dst, System.Drawing.Rectangle src)
+        {
+            IntPtr screen = IntPtr.Zero;
+            try
+            {
+                screen = GetDC(IntPtr.Zero);
+                using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(dst))
+                {
+                    IntPtr hdc = g.GetHdc();
+                    try
+                    {
+                        SetStretchBltMode(hdc, 4 /* HALFTONE */);
+                        SetBrushOrgEx(hdc, 0, 0, IntPtr.Zero);
+                        return StretchBlt(hdc, 0, 0, dst.Width, dst.Height, screen, src.X, src.Y, src.Width, src.Height, 0x00CC0020 /* SRCCOPY */);
+                    }
+                    finally { g.ReleaseHdc(hdc); }
+                }
+            }
+            catch { return false; }
+            finally { if (screen != IntPtr.Zero) ReleaseDC(IntPtr.Zero, screen); }
+        }
+
+        public static void IncludeInCapture(IntPtr hwnd)
+        {
+            try { SetWindowDisplayAffinity(hwnd, 0 /*WDA_NONE*/); } catch { }
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         public struct MEMORYSTATUSEX
         {
@@ -493,6 +527,171 @@ namespace ReClowns
             }
         }
 
+        // ---- примусово зробити своє вікно активним (поверх гри) ----
+        // Windows не дає фоновій програмі забрати фокус. Обхід, як у лаунчерів і оверлеїв:
+        // на мить «приєднуємо» свій потік до потоку активного вікна, тоді SetForegroundWindow дозволено.
+        [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool attach);
+        [DllImport("user32.dll")] private static extern IntPtr SetFocus(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern IntPtr SetActiveWindow(IntPtr hwnd);
+        [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(int pid);
+        [DllImport("user32.dll")] private static extern bool ClipCursor(IntPtr rect);
+
+        public static bool ForceForeground(IntPtr hwnd)
+        {
+            try
+            {
+                IntPtr fg = GetForegroundWindow();
+                if (fg == hwnd) return true;
+                uint fgPid;
+                uint fgThread = GetWindowThreadProcessId(fg, out fgPid);
+                uint me = GetCurrentThreadId();
+                bool attached = fgThread != 0 && fgThread != me && AttachThreadInput(me, fgThread, true);
+                try
+                {
+                    AllowSetForegroundWindow(-1);
+                    BringWindowToTop(hwnd);
+                    SetForegroundWindow(hwnd);
+                    SetActiveWindow(hwnd);
+                    SetFocus(hwnd);
+                }
+                finally
+                {
+                    if (attached) AttachThreadInput(me, fgThread, false);
+                }
+                ClipCursor(IntPtr.Zero);   // гра могла «замкнути» курсор у своєму вікні
+                return GetForegroundWindow() == hwnd;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // ---- вікно, яке Windows не вважає «повноекранною програмою» ----
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool SetPropW(IntPtr hwnd, string name, IntPtr data);
+
+        public static void MarkNonRude(IntPtr hwnd)
+        {
+            try { SetPropW(hwnd, "NonRudeHWND", (IntPtr)1); } catch { }
+        }
+
+        // ---- простій користувача і таймер сну Windows ----
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+        [DllImport("user32.dll")] private static extern bool GetLastInputInfo(ref LASTINPUTINFO info);
+
+        /// Скільки секунд не було жодного натискання / руху миші.
+        public static double UserIdleSeconds()
+        {
+            try
+            {
+                LASTINPUTINFO li = new LASTINPUTINFO();
+                li.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+                if (!GetLastInputInfo(ref li)) return 0;
+                return unchecked((uint)Environment.TickCount - li.dwTime) / 1000.0;
+            }
+            catch { return 0; }
+        }
+
+        [DllImport("powrprof.dll")] private static extern uint PowerGetActiveScheme(IntPtr root, out IntPtr scheme);
+        [DllImport("powrprof.dll")] private static extern uint PowerReadACValueIndex(IntPtr root, IntPtr scheme, ref Guid sub, ref Guid setting, out uint value);
+        [DllImport("powrprof.dll")] private static extern uint PowerReadDCValueIndex(IntPtr root, IntPtr scheme, ref Guid sub, ref Guid setting, out uint value);
+        [DllImport("kernel32.dll")] private static extern IntPtr LocalFree(IntPtr mem);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SYSTEM_POWER_STATUS { public byte ACLineStatus, BatteryFlag, BatteryLifePercent, SystemStatusFlag; public int BatteryLifeTime, BatteryFullLifeTime; }
+        [DllImport("kernel32.dll")] private static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS st);
+
+        /// «Переходити в сон через» з активної схеми живлення (від мережі чи батареї), у секундах. 0 — ніколи.
+        public static int SleepTimeoutSeconds()
+        {
+            IntPtr scheme = IntPtr.Zero;
+            try
+            {
+                if (PowerGetActiveScheme(IntPtr.Zero, out scheme) != 0) return 0;
+                Guid sub = new Guid("238C9FA8-0AAD-41ED-83F4-97BE242C8F20");      // GUID_SLEEP_SUBGROUP
+                Guid setting = new Guid("29F6C1DB-86DA-48C5-9FDB-F2B67B1F44DA");  // GUID_STANDBY_TIMEOUT
+                SYSTEM_POWER_STATUS ps;
+                bool onBattery = GetSystemPowerStatus(out ps) && ps.ACLineStatus == 0;
+                uint v;
+                uint r = onBattery ? PowerReadDCValueIndex(IntPtr.Zero, scheme, ref sub, ref setting, out v)
+                                   : PowerReadACValueIndex(IntPtr.Zero, scheme, ref sub, ref setting, out v);
+                return r == 0 ? (int)v : 0;
+            }
+            catch { return 0; }
+            finally { if (scheme != IntPtr.Zero) LocalFree(scheme); }
+        }
+
+        [DllImport("powrprof.dll")] private static extern uint CallNtPowerInformation(int level, IntPtr input, uint inLen, out uint output, uint outLen);
+        [DllImport("powrprof.dll", SetLastError = true)] private static extern bool SetSuspendState(bool hibernate, bool force, bool wakeupEventsDisabled);
+
+        /// Чи тримає хтось систему увімкненою (ES_SYSTEM_REQUIRED / ES_AWAYMODE_REQUIRED).
+        public static bool SomethingKeepsSystemAwake()
+        {
+            try
+            {
+                uint state;
+                if (CallNtPowerInformation(16 /* SystemExecutionState */, IntPtr.Zero, 0, out state, 4) != 0) return true;
+                return (state & 0x1) != 0 || (state & 0x40) != 0;
+            }
+            catch { return true; }
+        }
+
+        [DllImport("powrprof.dll")] private static extern uint CallNtPowerInformation(int level, IntPtr input, uint inLen, byte[] output, uint outLen);
+
+        /// Які режими сну підтримує ПК — для логу (S3 — класичний сон, AoAc — «сучасний режим очікування»).
+        public static string SleepCapabilities()
+        {
+            try
+            {
+                byte[] b = new byte[128];
+                if (CallNtPowerInformation(4 /* SystemPowerCapabilities */, IntPtr.Zero, 0, b, (uint)b.Length) != 0) return "невідомо";
+                return "S3 " + (b[5] != 0 ? "так" : "ні") + ", Modern Standby " + (b[20] != 0 ? "так" : "ні") + ", гібернація " + (b[6] != 0 ? "так" : "ні");
+            }
+            catch { return "невідомо"; }
+        }
+
+        // SetSuspendState працює лише з увімкненим правом «вимикати систему» (SeShutdownPrivilege).
+        // У звичайного користувача воно є, але вимкнене — без цього виклик мовчки не спрацьовував.
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        private struct TOKEN_PRIVILEGES { public int Count; public long Luid; public int Attributes; }
+        [DllImport("advapi32.dll", SetLastError = true)] private static extern bool OpenProcessToken(IntPtr process, int access, out IntPtr token);
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool LookupPrivilegeValueW(string system, string name, out long luid);
+        [DllImport("advapi32.dll", SetLastError = true)] private static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, ref TOKEN_PRIVILEGES state, int len, IntPtr prev, IntPtr retLen);
+        [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();
+
+        private static bool EnableShutdownPrivilege()
+        {
+            IntPtr token;
+            if (!OpenProcessToken(GetCurrentProcess(), 0x0020 | 0x0008 /* ADJUST_PRIVILEGES | QUERY */, out token)) return false;
+            try
+            {
+                TOKEN_PRIVILEGES tp = new TOKEN_PRIVILEGES();
+                tp.Count = 1;
+                tp.Attributes = 2;   // SE_PRIVILEGE_ENABLED
+                if (!LookupPrivilegeValueW(null, "SeShutdownPrivilege", out tp.Luid)) return false;
+                return AdjustTokenPrivileges(token, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero) && Marshal.GetLastWin32Error() == 0;
+            }
+            finally { CloseHandle(token); }
+        }
+
+        /// Присипити ПК. Повертає опис результату для логу.
+        public static string Sleep()
+        {
+            try
+            {
+                bool priv = EnableShutdownPrivilege();
+                bool ok = SetSuspendState(false, false, false);
+                int err = Marshal.GetLastWin32Error();
+                return ok ? "ok" : "Windows відмовила (код " + err + (priv ? "" : ", право на сон не ввімкнулось") + ")";
+            }
+            catch (Exception ex) { return "помилка: " + ex.Message; }
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         private struct PT { public int X, Y; }
 
@@ -555,6 +754,86 @@ namespace ReClowns
             {
                 CloseHandle(h);
             }
+        }
+    }
+}
+
+namespace ReClowns
+{
+    /// Невидиме вікно, яке отримує від Windows сповіщення «увімкнено / вимкнено режим відсутності» (Away Mode).
+    /// Коли користувач натискає «Сон», а якась програма (OBS під час запису) тримає ES_AWAYMODE_REQUIRED,
+    /// Windows не засинає, а лише гасить екран і продовжує працювати. Ловимо цей момент, щоб відпустити ПК.
+    internal sealed class PowerWatcher : System.Windows.Forms.NativeWindow, IDisposable
+    {
+        private static readonly Guid GuidSystemAwayMode = new Guid("98a7f580-01f7-48aa-9c0f-44352c29e5c0");
+        private static readonly Guid GuidConsoleDisplayState = new Guid("6fe69556-704a-47a0-8f24-c28d936fda47");
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern IntPtr RegisterPowerSettingNotification(IntPtr recipient, ref Guid setting, int flags);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool UnregisterPowerSettingNotification(IntPtr handle);
+
+        private IntPtr _reg, _regDisplay;
+
+        /// true — Windows увійшла в режим відсутності (користувач натиснув «Сон»), false — вийшла.
+        public event Action<bool> AwayModeChanged;
+
+        /// Стан екрана: 0 — вимкнено, 1 — увімкнено, 2 — притемнено.
+        public event Action<int> DisplayStateChanged;
+
+        public PowerWatcher()
+        {
+            CreateHandle(new System.Windows.Forms.CreateParams());
+            try
+            {
+                Guid g = GuidSystemAwayMode;
+                _reg = RegisterPowerSettingNotification(Handle, ref g, 0 /* DEVICE_NOTIFY_WINDOW_HANDLE */);
+                Guid d = GuidConsoleDisplayState;
+                _regDisplay = RegisterPowerSettingNotification(Handle, ref d, 0);
+            }
+            catch
+            {
+            }
+        }
+
+        protected override void WndProc(ref System.Windows.Forms.Message m)
+        {
+            const int WM_POWERBROADCAST = 0x0218, PBT_POWERSETTINGCHANGE = 0x8013;
+            if (m.Msg == WM_POWERBROADCAST && m.WParam.ToInt64() == PBT_POWERSETTINGCHANGE && m.LParam != IntPtr.Zero)
+            {
+                try
+                {
+                    byte[] guid = new byte[16];
+                    System.Runtime.InteropServices.Marshal.Copy(m.LParam, guid, 0, 16);
+                    Guid which = new Guid(guid);
+                    int len = System.Runtime.InteropServices.Marshal.ReadInt32(m.LParam, 16);
+                    int value = len >= 4 ? System.Runtime.InteropServices.Marshal.ReadInt32(m.LParam, 20) : 0;
+                    if (which == GuidSystemAwayMode)
+                    {
+                        Action<bool> h = AwayModeChanged;
+                        if (h != null) h(value != 0);
+                    }
+                    else if (which == GuidConsoleDisplayState)
+                    {
+                        Action<int> h = DisplayStateChanged;
+                        if (h != null) h(value);
+                    }
+                }
+                catch
+                {
+                }
+                m.Result = (IntPtr)1;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        public void Dispose()
+        {
+            try { if (_reg != IntPtr.Zero) UnregisterPowerSettingNotification(_reg); } catch { }
+            try { if (_regDisplay != IntPtr.Zero) UnregisterPowerSettingNotification(_regDisplay); } catch { }
+            _reg = _regDisplay = IntPtr.Zero;
+            try { DestroyHandle(); } catch { }
         }
     }
 }

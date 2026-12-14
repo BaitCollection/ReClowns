@@ -15,7 +15,7 @@ namespace ReClowns
     internal static class Program
     {
         public const string AppName = "ReClowns";
-        public const string Version = "0.10.3";
+        public const string Version = "0.11.5";
 
         [STAThread]
         private static void Main()
@@ -113,6 +113,17 @@ namespace ReClowns
             // Після сну захоплення екрана може «зависнути» — перезапускаємо запис.
             // (Зміну екрана й зависання ловить сторож у Recorder: якщо даних немає 8 с — перезапуск.)
             Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            try
+            {
+                _power = new PowerWatcher();
+                _power.AwayModeChanged += OnAwayModeChanged;
+                _power.DisplayStateChanged += OnDisplayStateChanged;
+                Log.Write("Сон на цьому ПК: " + Native.SleepCapabilities());
+            }
+            catch (Exception ex)
+            {
+                Log.Write("Сповіщення про сон: " + ex.Message);
+            }
 
             if (Recorder.FfmpegPath == null)
             {
@@ -120,8 +131,197 @@ namespace ReClowns
                     Program.AppName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
 
+            SyncAutostartPath();
             if (_settings.Enabled) _recorder.Start(_settings);
             UpdateStatus();
+
+            // сон: OBS (і звук) не дають Windows заснути, поки йде запис — пильнуємо простій самі
+            // оверлей готуємо заздалегідь, коли програма вже стартувала
+            System.Windows.Forms.Timer prewarm = new System.Windows.Forms.Timer();
+            prewarm.Interval = 3000;
+            prewarm.Tick += delegate { prewarm.Stop(); prewarm.Dispose(); PrewarmOverlay(); };
+            prewarm.Start();
+
+            _idleTimer = new System.Windows.Forms.Timer();
+            _idleTimer.Interval = 5000;
+            _idleTimer.Tick += delegate { CheckIdle(); };
+            _idleTimer.Start();
+        }
+
+        // ---------------- сон Windows ----------------
+
+        /// Для діагностики: чи OBS справді закрився перед сном.
+        private static void LogObsLeftovers()
+        {
+            try
+            {
+                int n = System.Diagnostics.Process.GetProcessesByName("obs64").Length + System.Diagnostics.Process.GetProcessesByName("obs-ffmpeg-mux").Length;
+                if (n > 0) Log.Write("Увага: процесів OBS ще працює: " + n);
+            }
+            catch
+            {
+            }
+        }
+
+        private PowerWatcher _power;
+        private bool _awayPaused;
+        private bool _displayPaused;
+
+        /// Екран погас. Поки OBS пише, Windows сама екран не гасить (OBS їй забороняє), отже це «Сон» / кнопка живлення.
+        /// На ПК із «сучасним режимом очікування» (Modern Standby) і в «режимі відсутності» OBS не дає ПК заснути
+        /// по-справжньому — тому одразу зупиняємо запис. Екран увімкнувся — запис знову йде.
+        private void OnDisplayStateChanged(int state)
+        {
+            Log.Write("Екран: " + (state == 0 ? "вимкнено" : state == 1 ? "увімкнено" : "притемнено"));
+            if (state == 0)
+            {
+                if (_displayPaused || !_recorder.IsRunning) return;
+                _displayPaused = true;
+                Log.Write("Екран вимкнено — зупиняю запис, щоб ПК міг заснути");
+                bool wasRecording = _recorder.IsRecording;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try
+                    {
+                        if (wasRecording) _recorder.StopRecording(true);
+                        _recorder.Stop();
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Write("Сон: " + ex.Message);
+                    }
+                });
+                UpdateStatus();
+            }
+            else if (state == 1 && _displayPaused)
+            {
+                _displayPaused = false;
+                if (!_awayPaused)
+                {
+                    Log.Write("Екран увімкнено — запис знову йде");
+                    RestartSoon(3000);
+                }
+            }
+        }
+
+        /// Користувач натиснув «Сон», а Windows лише погасила екран («режим відсутності»): це OBS під час запису
+        /// просить Windows не спати. Зупиняємо запис — OBS відпускає ПК — і, якщо Windows так і не заснула, присипляємо її самі.
+        private void OnAwayModeChanged(bool entering)
+        {
+            if (entering)
+            {
+                if (_awayPaused) return;
+                _awayPaused = true;
+                Log.Write("Windows переходить у сон (режим відсутності) — зупиняю запис, щоб ПК заснув");
+                bool wasRecording = _recorder.IsRecording;
+                DateTime started = DateTime.UtcNow;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try
+                    {
+                        if (wasRecording) _recorder.StopRecording(true);   // повний запис зберігаємо, а не губимо
+                        _recorder.Stop();
+                        Thread.Sleep(3000);
+                        // якщо ПК уже поспав і прокинувся — нічого не робимо
+                        if (_awayPaused && (DateTime.UtcNow - started).TotalSeconds < 60)
+                        {
+                            Log.Write("Режим відсутності не перейшов у сон — присипляю ПК");
+                            LogObsLeftovers();
+                            Log.Write("Сон: " + Native.Sleep());
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Write("Сон: " + ex.Message);
+                    }
+                });
+                UpdateStatus();
+            }
+            else if (_awayPaused)
+            {
+                // вихід із режиму відсутності буває і тоді, коли Windows якраз засинає по-справжньому —
+                // тому запис відновлюємо лише якщо користувач справді щось натиснув / рушив мишею
+                if (Native.UserIdleSeconds() < 5)
+                {
+                    _awayPaused = false;
+                    Log.Write("Вихід із режиму відсутності — запис знову йде");
+                    RestartSoon(3000);
+                }
+            }
+        }
+
+        private System.Windows.Forms.Timer _idleTimer;
+        private bool _idlePaused;
+        private bool _sleepRequested;
+
+        /// Коли користувач не торкався ПК стільки, скільки в Windows стоїть «переходити в сон через»,
+        /// ставимо запис на паузу (тоді OBS відпускає комп'ютер). Якщо після цього Windows однаково не засинає,
+        /// а інші програми сон не тримають — присипляємо ПК самі. Будь-який рух — запис знову йде.
+        private void CheckIdle()
+        {
+            try
+            {
+                double idle = Native.UserIdleSeconds();
+                if (_idlePaused)
+                {
+                    if (idle < 6)
+                    {
+                        _idlePaused = false;
+                        _sleepRequested = false;
+                        Log.Write("Користувач повернувся — запис знову йде");
+                        if (_settings.Enabled) { Settings snapshot = _settings.Clone(); ThreadPool.QueueUserWorkItem(delegate { _recorder.Start(snapshot); }); }
+                        UpdateStatus();
+                        return;
+                    }
+                    int timeoutNow = Native.SleepTimeoutSeconds();
+                    if (timeoutNow > 0 && !_sleepRequested && idle >= timeoutNow + 60 && !Native.SomethingKeepsSystemAwake())
+                    {
+                        _sleepRequested = true;
+                        Log.Write("Простій " + (int)idle + " с, Windows не заснула — присипляю ПК");
+                        Log.Write("Сон: " + Native.Sleep());
+                    }
+                    return;
+                }
+                int timeout = Native.SleepTimeoutSeconds();
+                if (timeout <= 0 || !_settings.Enabled) return;
+                if (_recorder.IsRecording) return;     // повний запис — користувач хоче писати навіть без дій
+                if (idle >= Math.Max(60, timeout - 20))
+                {
+                    _idlePaused = true;
+                    Log.Write("Простій " + (int)idle + " с (сон Windows через " + timeout + " с) — ставлю запис на паузу, щоб ПК міг заснути");
+                    ThreadPool.QueueUserWorkItem(delegate { _recorder.Stop(); });
+                    UpdateStatus();
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Write("Перевірка простою: " + ex.Message);
+            }
+        }
+
+        /// Якщо програму перенесли в іншу папку, автозапуск ще вказує на старий ReClowns.exe — оновлюємо шлях.
+        private static void SyncAutostartPath()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey, true))
+                {
+                    if (k == null) return;
+                    object v = k.GetValue(Program.AppName);
+                    if (v == null) return;
+                    string want = "\"" + Application.ExecutablePath + "\"";
+                    if (!string.Equals(Convert.ToString(v), want, StringComparison.OrdinalIgnoreCase))
+                    {
+                        k.SetValue(Program.AppName, want);
+                        Log.Write("Автозапуск: шлях оновлено (" + v + " → " + want + ")");
+                    }
+                    else Log.Write("Автозапуск: увімкнено (" + want + ")");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Write("Автозапуск: " + ex.Message);
+            }
         }
 
         // ---------------- гарячі клавіші ----------------
@@ -150,7 +350,7 @@ namespace ReClowns
         public void SaveClip(ForegroundInfo fg)
         {
             // Оверлей не закриваємо: новий кліп з'явиться в його списку, щойно збережеться.
-            if (_overlay != null && !_overlay.IsDisposed && fg == null) fg = _overlayForeground;
+            if (_overlay != null && !_overlay.IsDisposed && _overlay.IsOpen && fg == null) fg = _overlayForeground;
             if (!_recorder.IsRunning)
             {
                 ToastForm.Show("Кліп не збережено", _settings.Enabled ? "Запис ще запускається" : "Replay вимкнено", ToastForm.Kind.Error, 3000);
@@ -218,7 +418,7 @@ namespace ReClowns
                 UpdateStatus();
                 return;
             }
-            if (_overlay != null && !_overlay.IsDisposed)
+            if (_overlay != null && !_overlay.IsDisposed && _overlay.IsOpen)
             {
                 if (fg == null) fg = _overlayForeground;
                 _overlay.CloseOverlay();
@@ -281,6 +481,10 @@ namespace ReClowns
         {
             if (e.Mode == Microsoft.Win32.PowerModes.Resume)
             {
+                _awayPaused = false;
+                _displayPaused = false;
+                _idlePaused = false;
+                _sleepRequested = false;
                 Log.Write("Вихід зі сну — перезапускаю запис");
                 RestartSoon(4000);
             }
@@ -296,7 +500,7 @@ namespace ReClowns
                 _restartTimer.Tick += delegate
                 {
                     _restartTimer.Stop();
-                    if (!_settings.Enabled) return;
+                    if (!_settings.Enabled || _idlePaused || _awayPaused || _displayPaused) return;
                     Settings snapshot = _settings.Clone();
                     ThreadPool.QueueUserWorkItem(delegate { _recorder.Start(snapshot); });
                 };
@@ -308,9 +512,26 @@ namespace ReClowns
 
         // ---------------- оверлей ----------------
 
+        /// Створити оверлей заздалегідь (схованим), щоб Alt+Z не будував інтерфейс з нуля.
+        private void PrewarmOverlay()
+        {
+            try
+            {
+                if (_overlay != null && !_overlay.IsDisposed) return;
+                OverlayForm o = new OverlayForm(this, Screen.PrimaryScreen);
+                o.FormClosed += delegate { if (_overlay == o) _overlay = null; };
+                _overlay = o;
+                o.Prewarm();
+            }
+            catch (Exception ex)
+            {
+                Log.Write("Оверлей (підготовка): " + ex.Message);
+            }
+        }
+
         public void ToggleOverlay()
         {
-            if (_overlay != null && !_overlay.IsDisposed)
+            if (_overlay != null && !_overlay.IsDisposed && _overlay.IsOpen)
             {
                 _overlay.CloseOverlay();
                 return;
@@ -333,13 +554,18 @@ namespace ReClowns
             }
             try
             {
-                _overlay = new OverlayForm(this, screen, _overlayForeground);
-                _overlay.FormClosed += delegate { _overlay = null; };
-                _overlay.Show();
+                if (_overlay == null || _overlay.IsDisposed)
+                {
+                    OverlayForm o = new OverlayForm(this, screen);
+                    o.FormClosed += delegate { if (_overlay == o) _overlay = null; };
+                    _overlay = o;
+                }
+                _overlay.Open(screen, _overlayForeground);
             }
             catch (Exception ex)
             {
                 Log.Write("Оверлей: " + ex);
+                try { if (_overlay != null) _overlay.CloseForGood(); } catch { }
                 _overlay = null;
             }
         }
@@ -776,8 +1002,9 @@ namespace ReClowns
         private void ExitApp()
         {
             Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            if (_power != null) { _power.Dispose(); _power = null; }
 
-            if (_overlay != null && !_overlay.IsDisposed) _overlay.Close();
+            if (_overlay != null && !_overlay.IsDisposed) _overlay.CloseForGood();
             HideDot();
             if (_recorder.IsRecording)
             {

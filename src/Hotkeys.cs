@@ -1,7 +1,9 @@
 // ReClowns — гарячі клавіші.
-// Звичайні комбінації реєструються через RegisterHotKey (надійно, працює й поверх ігор).
-// Кнопки миші, одиночні клавіші з «пропускати в гру» та комбінації, зайняті іншою програмою,
-// ловляться низькорівневим хуком — він вмикається лише тоді, коли такі клавіші справді є.
+// Усі клавіші ловляться низькорівневим хуком в окремому потоці (RegisterHotKey — лише запасний варіант).
+// Чому так: якщо комбінацію (наприклад, Alt+Z) слухає ще й NVIDIA App, то з RegisterHotKey спрацьовували обидві
+// програми — і оверлей «відкривався й закривався через раз». Хук ReClowns перехоплює клавішу першим і не пропускає далі.
+// Хук переставляється раз на 30 с, щоб лишатися першим у черзі (після старту Windows інші програми ставлять свої пізніше),
+// і живе в окремому потоці — коли головний потік зайнятий (будує оверлей), Windows не знімає хук і не гальмує клавіатуру.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -235,28 +237,29 @@ namespace ReClowns
                 e.Binding = b;
                 e.PassThrough = s.GetHotkeyPass(action);
                 e.Id = id++;
-                if (b.IsMouse || e.PassThrough)
-                {
-                    e.ViaHook = true;
-                }
-                else if (!Native.RegisterHotKey(Handle, e.Id, b.Mods | Native.MOD_NOREPEAT, (uint)b.Key))
-                {
-                    // Комбінацію вже зайняла інша програма — ловимо її хуком (спрацюють обидві).
-                    e.ViaHook = true;
-                    _problems[action] = "Цю комбінацію також використовує інша програма (наприклад, NVIDIA App) — спрацюють обидві.";
-                    Log.Write("Гаряча клавіша " + b + " (" + action + ") зайнята іншою програмою — використовую хук");
-                }
+                e.ViaHook = true;     // усе через хук (див. коментар угорі)
                 _entries.Add(e);
             }
 
             bool needKb = false, needMouse = false;
             foreach (Entry e in _entries)
             {
-                if (!e.ViaHook) continue;
                 if (e.Binding.IsMouse) needMouse = true; else needKb = true;
             }
-            if (needKb) InstallKeyboardHook();
-            if (needMouse) InstallMouseHook();
+            _snapshot = _entries.ToArray();
+            StartHooks(needKb, needMouse);
+
+            // хук не встав — для клавіатури повертаємося до RegisterHotKey
+            if (needKb && !_kbOk)
+            {
+                foreach (Entry e in _entries)
+                {
+                    if (e.Binding.IsMouse || e.PassThrough) continue;
+                    if (Native.RegisterHotKey(Handle, e.Id, e.Binding.Mods | Native.MOD_NOREPEAT, (uint)e.Binding.Key)) e.ViaHook = false;
+                    else _problems[e.Action] = "Цю комбінацію вже використовує інша програма.";
+                }
+                _snapshot = _entries.ToArray();
+            }
         }
 
         private void Clear()
@@ -264,8 +267,110 @@ namespace ReClowns
             foreach (Entry e in _entries)
                 if (!e.ViaHook) Native.UnregisterHotKey(Handle, e.Id);
             _entries.Clear();
+            _snapshot = new Entry[0];
             _problems.Clear();
-            RemoveHooks();
+            StopHooks();
+        }
+
+        // ---------------- потік хуків ----------------
+
+        private volatile Entry[] _snapshot = new Entry[0];
+        private Thread _hookThread;
+        private volatile uint _hookThreadId;
+        private volatile bool _kbOk;
+        private bool _wantKb, _wantMouse;
+        private System.Threading.Timer _reinstall;
+        private const uint WM_QUIT = 0x0012, WM_APP_REINSTALL = 0x8001;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam, lParam; public uint time; public int x, y; }
+        [DllImport("user32.dll")] private static extern int GetMessage(out MSG msg, IntPtr hwnd, uint min, uint max);
+        [DllImport("user32.dll")] private static extern bool PeekMessage(out MSG msg, IntPtr hwnd, uint min, uint max, uint remove);
+        [DllImport("user32.dll")] private static extern bool PostThreadMessage(uint threadId, uint msg, IntPtr w, IntPtr l);
+        [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+
+        private void StartHooks(bool kb, bool mouse)
+        {
+            StopHooks();
+            _wantKb = kb;
+            _wantMouse = mouse;
+            _kbOk = false;
+            if (!kb && !mouse) return;
+            ManualResetEvent ready = new ManualResetEvent(false);
+            _hookThread = new Thread(delegate() { HookLoop(ready); });
+            _hookThread.IsBackground = true;
+            _hookThread.Priority = ThreadPriority.Highest;
+            _hookThread.Name = "ReClowns hotkey hook";
+            _hookThread.Start();
+            ready.WaitOne(3000);
+            _reinstall = new System.Threading.Timer(delegate
+            {
+                uint id = _hookThreadId;
+                if (id != 0) PostThreadMessage(id, WM_APP_REINSTALL, IntPtr.Zero, IntPtr.Zero);
+            }, null, 30000, 30000);
+        }
+
+        private void StopHooks()
+        {
+            if (_reinstall != null) { _reinstall.Dispose(); _reinstall = null; }
+            Thread t = _hookThread;
+            _hookThread = null;
+            if (t != null)
+            {
+                uint id = _hookThreadId;
+                if (id != 0) PostThreadMessage(id, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+                t.Join(2000);
+            }
+            _hookThreadId = 0;
+        }
+
+        private void HookLoop(ManualResetEvent ready)
+        {
+            MSG msg;
+            PeekMessage(out msg, IntPtr.Zero, 0, 0, 0);   // створити чергу повідомлень потоку
+            _hookThreadId = GetCurrentThreadId();
+            try
+            {
+                InstallHooks();
+            }
+            finally
+            {
+                ready.Set();
+            }
+            try
+            {
+                while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
+                {
+                    if (msg.message == WM_APP_REINSTALL) InstallHooks();   // стати знову першим у черзі хуків
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                RemoveHooks();
+            }
+        }
+
+        /// Ставить нові хуки й лише потім знімає старі — щоб не пропустити жодного натискання.
+        private void InstallHooks()
+        {
+            IntPtr oldKb = _kbHook, oldMouse = _mouseHook;
+            if (_wantKb)
+            {
+                if (_kbProc == null) _kbProc = KeyboardProc;
+                IntPtr h = SetWindowsHookEx(13 /*WH_KEYBOARD_LL*/, _kbProc, GetModuleHandle(null), 0);
+                if (h != IntPtr.Zero) { _kbHook = h; _kbOk = true; if (oldKb != IntPtr.Zero) UnhookWindowsHookEx(oldKb); }
+                else if (oldKb == IntPtr.Zero) Log.Write("Не вдалося встановити хук клавіатури: " + Marshal.GetLastWin32Error());
+            }
+            if (_wantMouse)
+            {
+                if (_mouseProc == null) _mouseProc = MouseProc;
+                IntPtr h = SetWindowsHookEx(14 /*WH_MOUSE_LL*/, _mouseProc, GetModuleHandle(null), 0);
+                if (h != IntPtr.Zero) { _mouseHook = h; if (oldMouse != IntPtr.Zero) UnhookWindowsHookEx(oldMouse); }
+                else if (oldMouse == IntPtr.Zero) Log.Write("Не вдалося встановити хук миші: " + Marshal.GetLastWin32Error());
+            }
         }
 
         private void Fire(string action)
@@ -325,25 +430,9 @@ namespace ReClowns
         private Entry Match(Keys key)
         {
             uint mods = CurrentMods();
-            foreach (Entry e in _entries)
+            foreach (Entry e in _snapshot)
                 if (e.ViaHook && e.Binding.Key == key && e.Binding.Mods == mods) return e;
             return null;
-        }
-
-        private void InstallKeyboardHook()
-        {
-            if (_kbHook != IntPtr.Zero) return;
-            _kbProc = KeyboardProc;
-            _kbHook = SetWindowsHookEx(13 /*WH_KEYBOARD_LL*/, _kbProc, GetModuleHandle(null), 0);
-            if (_kbHook == IntPtr.Zero) Log.Write("Не вдалося встановити хук клавіатури: " + Marshal.GetLastWin32Error());
-        }
-
-        private void InstallMouseHook()
-        {
-            if (_mouseHook != IntPtr.Zero) return;
-            _mouseProc = MouseProc;
-            _mouseHook = SetWindowsHookEx(14 /*WH_MOUSE_LL*/, _mouseProc, GetModuleHandle(null), 0);
-            if (_mouseHook == IntPtr.Zero) Log.Write("Не вдалося встановити хук миші: " + Marshal.GetLastWin32Error());
         }
 
         private void RemoveHooks()
@@ -351,6 +440,7 @@ namespace ReClowns
             if (_kbHook != IntPtr.Zero) { UnhookWindowsHookEx(_kbHook); _kbHook = IntPtr.Zero; }
             if (_mouseHook != IntPtr.Zero) { UnhookWindowsHookEx(_mouseHook); _mouseHook = IntPtr.Zero; }
             _swallowedDown.Clear();
+            _pressed.Clear();
         }
 
         private IntPtr KeyboardProc(int nCode, IntPtr wParam, IntPtr lParam)

@@ -33,7 +33,7 @@ namespace ReClowns
     internal sealed class OverlayForm : Form, IBackdropProvider
     {
         private readonly IAppHost _host;
-        private readonly ForegroundInfo _foreground;   // що було на екрані до відкриття оверлею
+        private ForegroundInfo _foreground;            // що було на екрані до відкриття оверлею
         private Bitmap _shot;                          // знімок гри (поки оверлей відкритий — для живого перерахунку фону)
         private Bitmap _backdrop;                      // знімок + розмиття + затемнення
         private readonly UiScrollPanel _clipsPanel = new UiScrollPanel();
@@ -57,16 +57,36 @@ namespace ReClowns
         private UiButton _openFolder;
         private string _pickerOpen;    // який вибір кольору розгорнуто ("accent" / "panel" / null)
 
-        public OverlayForm(IAppHost host, Screen screen, ForegroundInfo foreground)
+        private readonly System.Diagnostics.Stopwatch _openClock = new System.Diagnostics.Stopwatch();
+        private string _openTimes = "";
+        private bool _reallyClose;
+        private bool _built;
+
+        /// Чи оверлей зараз на екрані (між відкриттями вікно лише ховається, а не знищується).
+        public bool IsOpen { get { return !_closing && Visible; } }
+
+        // Оверлей створюється ОДИН раз (заздалегідь, у фоні) і далі лише ховається / показується.
+        // Так інтерфейс не будується з нуля при кожному Alt+Z: при відкритті лише робиться знімок екрана
+        // і перераховується розмитий фон, а список кліпів оновлюється вже після появи.
+        private static Rectangle AreaFor(Screen screen, Settings s)
+        {
+            Rectangle area = screen.Bounds;
+            // «не повноекранний» режим: на 1 піксель нижчий за екран — тоді Windows і Wallpaper Engine
+            // не вважають оверлей повноекранною програмою (шпалери не зупиняються, панель задач не ховається)
+            if (s.OverlayNotFullscreen) area.Height -= 1;
+            return area;
+        }
+
+        public OverlayForm(IAppHost host, Screen screen)
         {
             _host = host;
-            _foreground = foreground;
+            _closing = true;   // ще не відкритий
             Theme.Accent = host.Settings.Accent;
             Theme.ApplyPanelColor(host.Settings.Panel);
 
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
-            Bounds = screen.Bounds;
+            Bounds = AreaFor(screen, host.Settings);
             TopMost = true;
             ShowInTaskbar = false;
             KeyPreview = true;
@@ -74,9 +94,6 @@ namespace ReClowns
             DoubleBuffered = true;
             Text = "ReClowns";
             Opacity = 0;
-
-            _shot = CaptureScreen(screen.Bounds);
-            _backdrop = MakeBackdrop(_shot, screen.Bounds.Size, host.Settings);
 
             _clipsPanel.Title = "Останні кліпи";
             _settingsPanel.Title = "Налаштування";
@@ -105,17 +122,12 @@ namespace ReClowns
             BuildTabs();
             BuildDock();
             LayoutAll();
-            BuildPanelBackgrounds();
-            BuildClips();
-            BuildSettings();
 
             _timer.Interval = 1000;
             _timer.Tick += delegate { RefreshDock(); Invalidate(_statusRect); };
-            _timer.Start();
 
             _meterTimer.Interval = 50;
             _meterTimer.Tick += delegate { UpdateMeters(); };
-            _meterTimer.Start();
 
             _lookTimer.Interval = 90;
             _lookTimer.Tick += delegate { _lookTimer.Stop(); ApplyLook(); };
@@ -135,28 +147,138 @@ namespace ReClowns
         {
             base.OnHandleCreated(e);
             if (_host.Settings.OverlayHideFromCapture) Native.ExcludeFromCapture(Handle);
+            if (_host.Settings.OverlayNotFullscreen) Native.MarkNonRude(Handle);
         }
 
-        protected override void OnShown(EventArgs e)
+        /// Побудувати інтерфейс заздалегідь, не показуючи (викликається після старту програми).
+        public void Prewarm()
         {
-            base.OnShown(e);
-            Activate();
-            // плавна поява
+            if (_built) return;
+            IntPtr h = Handle;   // створює вікно й елементи
+            BuildClips();
+            BuildSettings();
+            _built = true;
+        }
+
+        /// Відкрити оверлей: знімок екрана, фон, показ із плавною появою. Інтерфейс уже готовий.
+        public void Open(Screen screen, ForegroundInfo foreground)
+        {
+            _openClock.Reset();
+            _openClock.Start();
+            _openTimes = "";
+            _foreground = foreground;
+            Settings s = _host.Settings;
+            Theme.Accent = s.Accent;
+            Theme.ApplyPanelColor(s.Panel);
+
+            Rectangle area = AreaFor(screen, s);
+            bool resized = area != Bounds;
+            if (resized) { Bounds = area; LayoutAll(); }
+
+            Opacity = 0;
+            if (_shot != null) _shot.Dispose();
+            _shot = CaptureScreen(area, CaptureScale(s));
+            _openTimes += "знімок " + _openClock.ElapsedMilliseconds;
+            Bitmap old = _backdrop;
+            _backdrop = MakeBackdrop(_shot, area.Size, s);
+            if (old != null) old.Dispose();
+            BuildPanelBackgrounds();
+            _openTimes += ", фон " + _openClock.ElapsedMilliseconds;
+
+            if (!_built || resized) { BuildClips(); BuildSettings(); _built = true; }
+            _close.Hint = HotkeyBinding.Parse(s.GetHotkey(HotkeyActions.Overlay)).IsEmpty ? "Esc" : HotkeyBinding.Parse(s.GetHotkey(HotkeyActions.Overlay)).Display + " / Esc";
+            RefreshDock();
+
+            if (IsHandleCreated)
+            {
+                if (s.OverlayHideFromCapture) Native.ExcludeFromCapture(Handle); else Native.IncludeInCapture(Handle);
+                if (s.OverlayNotFullscreen) Native.MarkNonRude(Handle);
+            }
+
+            _closing = false;
+            _timer.Start();
+            _meterTimer.Start();
+            Show();
+            Invalidate(true);
+            // одразу забираємо фокус у гри — інакше миша «не рухається», поки не клікнеш по оверлею
+            if (!Native.ForceForeground(Handle)) Activate();
+            _openTimes += ", показ " + _openClock.ElapsedMilliseconds;
+
+            // плавна поява (як було)
             System.Windows.Forms.Timer fade = new System.Windows.Forms.Timer();
             fade.Interval = 15;
             fade.Tick += delegate
             {
+                if (IsDisposed) { fade.Stop(); fade.Dispose(); return; }
                 Opacity = Math.Min(1.0, Opacity + 0.2);
-                if (Opacity >= 1.0) { fade.Stop(); fade.Dispose(); }
+                if (Opacity >= 1.0)
+                {
+                    fade.Stop();
+                    fade.Dispose();
+                    // свіжий список кліпів і налаштування — вже після появи, щоб не затримувати відкриття
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        if (_closing || IsDisposed) return;
+                        if (_player == null) RefreshClips();
+                        int keep = _settingsPanel.Offset;
+                        BuildSettings();
+                        _settingsPanel.ScrollTo(keep);
+                        Log.Write("Оверлей відкрито за " + _openClock.ElapsedMilliseconds + " мс (" + _openTimes + ")");
+                    });
+                }
             };
             fade.Start();
+
+            // друга спроба фокусу через мить — деякі ігри повертають собі фокус
+            System.Windows.Forms.Timer refocus = new System.Windows.Forms.Timer();
+            refocus.Interval = 150;
+            refocus.Tick += delegate
+            {
+                refocus.Stop();
+                refocus.Dispose();
+                try { if (!_closing && !IsDisposed && Native.GetForegroundWindow() != Handle) Native.ForceForeground(Handle); } catch { }
+            };
+            refocus.Start();
         }
 
+        /// Сховати оверлей (вікно лишається готовим для наступного відкриття).
         public void CloseOverlay()
         {
             if (_closing) return;
             _closing = true;
+            _timer.Stop();
+            _meterTimer.Stop();
+            _lookTimer.Stop();
+            if (_player != null) ClosePlayer();
+            _host.Hotkeys.Suspended = false;
+            _pickerOpen = null;
+            _appPickerOpen = false;
+            Hide();
+            // великі картинки не тримаємо в пам'яті, поки оверлей схований
+            if (_shot != null) { _shot.Dispose(); _shot = null; }
+            if (_backdrop != null) { _backdrop.Dispose(); _backdrop = null; }
+            _clipsPanel.ClearBackground();
+            _settingsPanel.ClearBackground();
+        }
+
+        /// Справжнє закриття — лише при виході з програми.
+        public void CloseForGood()
+        {
+            _reallyClose = true;
+            _closing = true;
             Close();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            // Alt+F4 тощо — лише ховаємо
+            if (!_reallyClose && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                CloseOverlay();
+                return;
+            }
+            base.OnFormClosing(e);
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -209,9 +331,24 @@ namespace ReClowns
 
         // ================= фон =================
 
-        private static Bitmap CaptureScreen(Rectangle bounds)
+        /// У скільки разів зменшувати знімок: фон однаково розмивається, тож повна роздільність не потрібна.
+        private static int CaptureScale(Settings s)
         {
-            Bitmap shot = new Bitmap(bounds.Width, bounds.Height);
+            int blur = Math.Max(0, Math.Min(100, s.OverlayBlurPct));
+            if (blur <= 0) return 1;
+            int factor = 2 + blur * 30 / 100;
+            return Math.Max(1, Math.Min(4, factor / 2));
+        }
+
+        private static Bitmap CaptureScreen(Rectangle bounds, int scale)
+        {
+            if (scale > 1)
+            {
+                Bitmap small = new Bitmap(Math.Max(1, bounds.Width / scale), Math.Max(1, bounds.Height / scale), System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                if (Native.CaptureScreenScaled(small, bounds)) return small;
+                small.Dispose();
+            }
+            Bitmap shot = new Bitmap(bounds.Width, bounds.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
             try
             {
                 using (Graphics g = Graphics.FromImage(shot)) g.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size);
@@ -226,22 +363,28 @@ namespace ReClowns
         /// Знімок гри → розмиття (зменшити й розтягнути назад) → затемнення.
         private static Bitmap MakeBackdrop(Bitmap shot, Size size, Settings s)
         {
-            Bitmap result = new Bitmap(size.Width, size.Height);
+            Bitmap result = new Bitmap(size.Width, size.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
             try
             {
                 using (Graphics g = Graphics.FromImage(result))
                 {
                     int blur = Math.Max(0, Math.Min(100, s.OverlayBlurPct));
+                    int alpha = (int)(255 * Math.Max(0, Math.Min(95, s.OverlayDim)) / 100.0);
+                    bool dimmed = false;
                     if (shot == null) g.Clear(Color.FromArgb(16, 17, 21));
-                    else if (blur <= 0) g.DrawImageUnscaled(shot, 0, 0);
+                    else if (blur <= 0)
+                    {
+                        if (shot.Width == size.Width) g.DrawImageUnscaled(shot, 0, 0);
+                        else { g.InterpolationMode = InterpolationMode.Bilinear; g.DrawImage(shot, new Rectangle(0, 0, size.Width, size.Height)); }
+                    }
                     else
                     {
                         int factor = 2 + blur * 30 / 100;     // 0% → без розмиття, 100% → у 32 рази
                         int sw = Math.Max(1, size.Width / factor), sh = Math.Max(1, size.Height / factor);
                         // зменшуємо, а розтягуємо назад у два кроки — так розмиття плавне, без «пікселів»
                         int mw = Math.Min(size.Width, sw * 4), mh = Math.Min(size.Height, sh * 4);
-                        using (Bitmap small = new Bitmap(sw, sh))
-                        using (Bitmap mid = new Bitmap(mw, mh))
+                        using (Bitmap small = new Bitmap(sw, sh, System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
+                        using (Bitmap mid = new Bitmap(mw, mh, System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
                         {
                             using (Graphics smg = Graphics.FromImage(small))
                             {
@@ -253,14 +396,18 @@ namespace ReClowns
                                 mg.InterpolationMode = InterpolationMode.HighQualityBicubic;
                                 mg.PixelOffsetMode = PixelOffsetMode.Half;
                                 mg.DrawImage(small, new Rectangle(0, 0, mw, mh));
+                                // затемнення — на маленькій картинці, а не на весь екран (результат той самий)
+                                if (alpha > 0)
+                                    using (SolidBrush dim = new SolidBrush(Color.FromArgb(alpha, 8, 9, 12))) mg.FillRectangle(dim, 0, 0, mw, mh);
                             }
-                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                            dimmed = true;
+                            // останній крок на весь екран — білінійно: картинка вже розмита, а це в рази швидше за бікубічне
+                            g.InterpolationMode = InterpolationMode.Bilinear;
                             g.PixelOffsetMode = PixelOffsetMode.Half;
                             g.DrawImage(mid, new Rectangle(0, 0, size.Width, size.Height));
                         }
                     }
-                    int alpha = (int)(255 * Math.Max(0, Math.Min(95, s.OverlayDim)) / 100.0);
-                    if (alpha > 0)
+                    if (alpha > 0 && !dimmed)
                         using (SolidBrush dim = new SolidBrush(Color.FromArgb(alpha, 8, 9, 12))) g.FillRectangle(dim, 0, 0, size.Width, size.Height);
                 }
             }
@@ -534,17 +681,17 @@ namespace ReClowns
             Thread t = new Thread(delegate()
             {
                 // вікно може бути ще не створене (BuildClips викликається з конструктора)
-                for (int w8 = 0; w8 < 100 && !IsHandleCreated && !_closing; w8++) Thread.Sleep(50);
+                for (int w8 = 0; w8 < 100 && !IsHandleCreated && !IsDisposed; w8++) Thread.Sleep(50);
                 foreach (ClipCard c in toLoad)
                 {
-                    if (_closing) return;
+                    if (IsDisposed || c.IsDisposed) return;
                     Image img = Clips.Thumbnail(c.Clip);
                     if (img == null) continue;
                     try
                     {
                         BeginInvoke(new MethodInvoker(delegate
                         {
-                            if (_closing || c.IsDisposed) { img.Dispose(); return; }
+                            if (IsDisposed || c.IsDisposed) { img.Dispose(); return; }
                             c.SetThumb(img);
                         }));
                     }
@@ -1025,6 +1172,9 @@ namespace ReClowns
                 if (s.Engine == "obs" && !ObsEngine.IsInstalled)
                     Note("OBS ще не завантажено — запусти build.cmd, він завантажить портативний OBS у папку програми. Поки пишу вбудованим рушієм.", Theme.Warning);
                 Section("Інше");
+                Toggle("Оверлей не як повноекранна програма", "Не зупиняє шпалери Wallpaper Engine і не ховає панель задач, поки відкритий оверлей", s.OverlayNotFullscreen,
+                    "Увімкнено — Windows (і Wallpaper Engine) не вважають оверлей повноекранною програмою: шпалери не ставляться на паузу, поки він відкритий. Оверлей стає на 1 піксель нижчим за екран — цього не видно. Діє з наступного відкриття.",
+                    delegate(bool v) { s.OverlayNotFullscreen = v; _host.SaveSettings(); });
                 Toggle("Звук при збереженні кліпу", null, s.Sound, "Коротко дзенькнути, коли кліп збережено або коли зберегти не вдалося.",
                     delegate(bool v) { s.Sound = v; _host.SaveSettings(); });
                 Toggle("Показувати сповіщення в записі", "Вікно «Кліп збережено» після Alt+F10 потраплятиме в кліпи й демонстрацію екрана", !s.ToastHideFromCapture,

@@ -437,7 +437,9 @@ namespace ReClowns
                         try { alive = _obs != null && !_obs.HasExited; } catch { alive = false; }
                         if (!alive) { err = "OBS закрився"; break; }
                         if (_ws == null || !_ws.IsOpen) { err = "зв'язок з OBS обірвався"; break; }
-                        if (_hideTray && (++_trayTick % 6) == 0) SetTrayHidden(true);   // OBS/Explorer може повернути іконку — прибираємо знову
+                        if ((_trayTick % 2) == 0) { try { TrackForeground(); } catch (Exception ex) { Log.Write("OBS: вибір гри: " + ex.Message); } }
+                        if (_hideTray && (++_trayTick % 6) == 0) SetTrayHidden(true);
+                        else if (!_hideTray) _trayTick++;   // OBS/Explorer може повернути іконку — прибираємо знову
                         if (statsClock.ElapsedMilliseconds > 60000)
                         {
                             statsClock.Reset();
@@ -846,10 +848,15 @@ namespace ReClowns
             FitToCanvas(Int(r1, "sceneItemId"), baseW, baseH);
 
             // гра (зверху) — Game Capture будь-якої повноекранної гри
-            Dictionary<string, object> game = Obj("capture_mode", "any_fullscreen", "capture_cursor", true, "allow_transparency", false,
+            // Game Capture — лише конкретної гри, яка зараз активна (ReClowns сам підставляє її, див. TrackForeground).
+            // Режим «будь-яка повноекранна програма» міг «прилипнути» до Telegram чи браузера, і в кліпі був не той екран.
+            Dictionary<string, object> game = Obj("capture_mode", "window", "window", "", "priority", 2, "capture_cursor", true, "allow_transparency", false,
                 "anti_cheat_hook", true, "capture_overlays", false, "limit_framerate", false);
-            Dictionary<string, object> r2 = Request("CreateInput", Obj("sceneName", _scene, "inputName", GameSourceName, "inputKind", "game_capture", "inputSettings", game, "sceneItemEnabled", true), 10000);
-            FitToCanvas(Int(r2, "sceneItemId"), baseW, baseH);
+            Dictionary<string, object> r2 = Request("CreateInput", Obj("sceneName", _scene, "inputName", GameSourceName, "inputKind", "game_capture", "inputSettings", game, "sceneItemEnabled", false), 10000);
+            _gameItemId = Int(r2, "sceneItemId");
+            _gameEnabled = false;
+            _gameTarget = null;
+            FitToCanvas(_gameItemId, baseW, baseH);
 
             // звук
             for (int i = 0; i < _tracks.Count; i++)
@@ -880,6 +887,63 @@ namespace ReClowns
                 }
             }
             Log.Write("OBS: сцена готова (екран " + monitorId + ", Game Capture, звук: " + _tracks.Count + ")");
+        }
+
+        // ================= яку гру захоплювати =================
+
+        private int _gameItemId;
+        private bool _gameEnabled;
+        private string _gameTarget;
+        private static readonly string OwnExe = Path.GetFileName(System.Windows.Forms.Application.ExecutablePath).ToLowerInvariant();
+
+        private static string EncodeWindowPart(string s)
+        {
+            return (s ?? "").Replace("#", "#22").Replace(":", "#3A");
+        }
+
+        /// Раз на секунду: якщо активне вікно — гра на моніторі, що записується, Game Capture захоплює саме її.
+        /// Інакше Game Capture вимикається, і в кліп іде те, що реально на екрані (Display Capture).
+        private void TrackForeground()
+        {
+            if (_gameItemId <= 0 || _scene == null) return;
+            ForegroundInfo fg = GameDetect.CaptureForeground();
+            if (fg == null || string.IsNullOrEmpty(fg.ExePath)) return;
+            string exeName = Path.GetFileName(fg.ExePath);
+            string exe = exeName.ToLowerInvariant();
+            if (exe == OwnExe || exe == "obs64.exe") return;   // оверлей ReClowns або сам OBS — нічого не міняємо
+
+            bool onRecordedScreen = true;
+            try
+            {
+                System.Windows.Forms.Screen[] sc = System.Windows.Forms.Screen.AllScreens;
+                if (sc.Length > 1 && fg.ScreenDevice != null)
+                    onRecordedScreen = fg.ScreenDevice == sc[Math.Max(0, Math.Min(_s.Monitor, sc.Length - 1))].DeviceName;
+            }
+            catch
+            {
+            }
+
+            bool game = onRecordedScreen && GameDetect.LooksLikeGame(fg, _s);
+            if (game)
+            {
+                if (exe != _gameTarget)
+                {
+                    string window = EncodeWindowPart(fg.WindowTitle) + ":" + EncodeWindowPart(fg.WindowClass) + ":" + EncodeWindowPart(exeName);
+                    if (SafeRequest("SetInputSettings", Obj("inputName", GameSourceName, "inputSettings", Obj("capture_mode", "window", "window", window, "priority", 2), "overlay", true)) != null)
+                    {
+                        _gameTarget = exe;
+                        Log.Write("OBS: захоплення гри → " + exeName);
+                    }
+                }
+                if (!_gameEnabled && SafeRequest("SetSceneItemEnabled", Obj("sceneName", _scene, "sceneItemId", _gameItemId, "sceneItemEnabled", true)) != null)
+                    _gameEnabled = true;
+            }
+            else if (_gameEnabled)
+            {
+                // активна звичайна програма — пишемо екран як є
+                if (SafeRequest("SetSceneItemEnabled", Obj("sceneName", _scene, "sceneItemId", _gameItemId, "sceneItemEnabled", false)) != null)
+                    _gameEnabled = false;
+            }
         }
 
         private void FitToCanvas(int itemId, int w, int h)

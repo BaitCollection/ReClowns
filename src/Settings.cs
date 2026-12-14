@@ -34,7 +34,8 @@ namespace ReClowns
         public int PanelOpacity = 85;       // % непрозорості вікон (100 — суцільні)
         public int PanelDim = 60;            // % додаткового затемнення гри під вікнами
         public bool OverlayHideFromCapture = false;
-        public bool OverlayOnRecordMonitor = false;   // відкривати оверлей на моніторі, який записується
+        public bool OverlayOnRecordMonitor = false;
+        public bool OverlayNotFullscreen = false;     // Windows (і Wallpaper Engine) не вважають оверлей повноекранною програмою   // відкривати оверлей на моніторі, який записується
         public bool ToastHideFromCapture = true;
         public string AudioOutput = "separate";        // separate | mixed | both — як писати звук у файл
         public int DockTransparency = 0;               // % прозорості кнопок унизу оверлею
@@ -219,6 +220,7 @@ namespace ReClowns
                         case "dockmonochrome": s.DockMonochrome = v == "1" || v.ToLowerInvariant() == "true"; break;
                         case "docktint": s.DockTint = v; break;
                         case "toasthidefromcapture": s.ToastHideFromCapture = v == "1" || v.ToLowerInvariant() == "true"; break;
+                        case "overlaynotfullscreen": s.OverlayNotFullscreen = v == "1" || v.ToLowerInvariant() == "true"; break;
                         case "overlayonrecordmonitor": s.OverlayOnRecordMonitor = v == "1" || v.ToLowerInvariant() == "true"; break;
                         case "overlayhidefromcapture": s.OverlayHideFromCapture = v == "1" || v.ToLowerInvariant() == "true"; break;
                         default:
@@ -283,6 +285,7 @@ namespace ReClowns
                 sb.AppendLine("PanelDim=" + PanelDim);
                 sb.AppendLine("OverlayHideFromCapture=" + (OverlayHideFromCapture ? "1" : "0"));
                 sb.AppendLine("OverlayOnRecordMonitor=" + (OverlayOnRecordMonitor ? "1" : "0"));
+                sb.AppendLine("OverlayNotFullscreen=" + (OverlayNotFullscreen ? "1" : "0"));
                 sb.AppendLine("ToastHideFromCapture=" + (ToastHideFromCapture ? "1" : "0"));
                 sb.AppendLine("AudioOutput=" + AudioOutput);
                 sb.AppendLine("Engine=" + Engine);

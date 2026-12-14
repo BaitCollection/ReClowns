@@ -16,6 +16,8 @@ namespace ReClowns
         public string WindowTitle;
         public string WindowClass;
         public bool IsFullscreen;    // вікно займає весь монітор (так зазвичай виглядають ігри)
+        public IntPtr Hwnd;
+        public string ScreenDevice;  // \\.\DISPLAYn монітора, на якому вікно
     }
 
     internal static class GameDetect
@@ -44,6 +46,7 @@ namespace ReClowns
             {
                 IntPtr hwnd = Native.GetForegroundWindow();
                 if (hwnd == IntPtr.Zero) return info;
+                info.Hwnd = hwnd;
                 StringBuilder sb = new StringBuilder(512);
                 Native.GetWindowText(hwnd, sb, sb.Capacity);
                 info.WindowTitle = sb.ToString();
@@ -56,7 +59,9 @@ namespace ReClowns
                 RECT r;
                 if (GetWindowRect(hwnd, out r) && info.WindowClass != "Progman" && info.WindowClass != "WorkerW")
                 {
-                    System.Drawing.Rectangle b = System.Windows.Forms.Screen.FromHandle(hwnd).Bounds;
+                    System.Windows.Forms.Screen scr = System.Windows.Forms.Screen.FromHandle(hwnd);
+                    info.ScreenDevice = scr.DeviceName;
+                    System.Drawing.Rectangle b = scr.Bounds;
                     info.IsFullscreen = r.Left <= b.Left && r.Top <= b.Top && r.Right >= b.Right && r.Bottom >= b.Bottom;
                 }
             }
@@ -96,6 +101,25 @@ namespace ReClowns
                 if (!string.IsNullOrEmpty(custom)) return custom;
             }
             return name;
+        }
+
+        /// Чи активне вікно — гра (без запису в налаштування; можна викликати з будь-якого потоку).
+        public static bool LooksLikeGame(ForegroundInfo fg, Settings settings)
+        {
+            if (fg == null || string.IsNullOrEmpty(fg.ExePath)) return false;
+            string exeName = Path.GetFileName(fg.ExePath);
+            if (NotGames.Contains(exeName)) return false;
+            if (fg.WindowClass == "Progman" || fg.WindowClass == "WorkerW" || fg.WindowClass == "Shell_TrayWnd") return false;
+            try
+            {
+                string kind;
+                if (settings != null && settings.GameKind.TryGetValue(exeName.ToLowerInvariant(), out kind)) return kind == "game";
+            }
+            catch
+            {
+            }
+            if (fg.IsFullscreen) return true;
+            try { return !string.IsNullOrEmpty(FromLaunchers(fg.ExePath)); } catch { return false; }
         }
 
         private static string ResolveRaw(ForegroundInfo fg, out bool fromLauncher)
